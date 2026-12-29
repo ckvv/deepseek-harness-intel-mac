@@ -1,11 +1,11 @@
-# Daily unsigned Intel macOS Desktop build, published to this repository's Releases.
+# Weekly unsigned Intel macOS Desktop build, published to this repository's Releases.
 # Build source is cloned from upstream master on every run; this repository only
 # hosts the workflow and release assets.
-name: Daily Desktop · macOS · Intel Release
+name: Weekly Desktop · macOS · Intel Release
 
 on:
   schedule:
-    - cron: '20 19 * * *'
+    - cron: '20 19 * * 0'
   workflow_dispatch:
 
 permissions:
@@ -52,7 +52,7 @@ jobs:
           if [[ "$build" == "false" ]]; then
             echo "Upstream commit $commit is already published; skipping build."
             {
-              echo "## macOS Intel (x64) nightly"
+              echo "## macOS Intel (x64) weekly build"
               echo
               echo "Skipped: upstream commit \`$commit\` is already published in \`$tag\`."
             } >> "$GITHUB_STEP_SUMMARY"
@@ -146,7 +146,7 @@ jobs:
             echo "This build is unsigned and not notarized. On first launch, right-click DeepSeek Harness and choose Open, or run \`xattr -cr \"/Applications/DeepSeek Harness.app\"\`. Automatic updates are not included."
           } > "$notes"
           tag="macos-x64-nightly"
-          title="DeepSeek Harness · macOS Intel (x64) nightly (v${version})"
+          title="DeepSeek Harness · macOS Intel (x64) (v${version})"
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release edit "$tag" --title "$title" --notes-file "$notes" --prerelease
           else
@@ -154,7 +154,7 @@ jobs:
           fi
           gh release upload "$tag" "$asset_path" "$sum_path" --clobber
           {
-            echo "## macOS Intel (x64) nightly"
+            echo "## macOS Intel (x64) weekly build"
             echo
             echo "- Product version: \`${version}\`"
             echo "- Source commit: \`${commit}\`"
