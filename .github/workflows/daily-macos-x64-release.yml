@@ -1,0 +1,172 @@
+# Daily unsigned Intel macOS Desktop build, published to this repository's Releases.
+# Build source is cloned from upstream master on every run; this repository only
+# hosts the workflow and release assets.
+name: Daily Desktop · macOS · Intel Release
+
+on:
+  schedule:
+    - cron: '20 19 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: daily-macos-x64-release
+  cancel-in-progress: false
+
+env:
+  DSH_TELEMETRY_DISABLED: '1'
+
+jobs:
+  package-release:
+    runs-on: macos-15-intel
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: bash
+        working-directory: source
+    steps:
+      - name: Check out latest upstream master
+        working-directory: .
+        run: git clone --depth=1 --branch master https://github.com/deepseek-ai/deepseek-harness.git source
+      - name: Check whether upstream master changed
+        id: upstream
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          commit="$(git -C source rev-parse HEAD)"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          build=true
+          if [[ "$GITHUB_EVENT_NAME" != "workflow_dispatch" ]]; then
+            tag="macos-x64-nightly"
+            if body="$(gh release view "$tag" --json body --jq .body 2>/dev/null)" \
+              && printf '%s\n' "$body" | grep -Fq "$commit"; then
+              build=false
+            fi
+          fi
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+          if [[ "$build" == "false" ]]; then
+            echo "Upstream commit $commit is already published; skipping build."
+            {
+              echo "## macOS Intel (x64) nightly"
+              echo
+              echo "Skipped: upstream commit \`$commit\` is already published in \`$tag\`."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: pnpm/action-setup@v5.0.0
+        if: steps.upstream.outputs.build == 'true'
+        with:
+          package_json_file: source/package.json
+          dest: ${{ runner.temp }}/setup-pnpm-${{ github.run_id }}-${{ github.run_attempt }}
+      - uses: actions/setup-node@v7.0.0
+        if: steps.upstream.outputs.build == 'true'
+        with:
+          node-version: '^24.22.3'
+      - name: Configure external build caches
+        if: steps.upstream.outputs.build == 'true'
+        run: |
+          cache_root="$GITHUB_WORKSPACE/.cache"
+          mkdir -p "$cache_root/pnpm-store" "$cache_root/dsh-desktop"
+          echo "PNPM_CONFIG_STORE_DIR=$cache_root/pnpm-store" >> "$GITHUB_ENV"
+          echo "DSH_DESKTOP_PACKAGE_CACHE_DIR=$cache_root/dsh-desktop" >> "$GITHUB_ENV"
+      - name: Restore workspace pnpm store
+        id: pnpm-cache
+        if: steps.upstream.outputs.build == 'true'
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ github.workspace }}/.cache/pnpm-store
+          key: ${{ runner.os }}-${{ runner.arch }}-pnpm-v1-${{ hashFiles('source/pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-pnpm-v1-
+      - name: Restore desktop package download cache
+        id: desktop-cache
+        if: steps.upstream.outputs.build == 'true'
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ github.workspace }}/.cache/dsh-desktop
+          key: ${{ runner.os }}-${{ runner.arch }}-dsh-desktop-v1-${{ hashFiles('source/scripts/primary-runtime/lock.json', 'source/apps/desktop/package.json', 'source/apps/desktop/scripts/prepare-dsh.ts') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-dsh-desktop-v1-
+      - name: Install locked dependencies
+        if: steps.upstream.outputs.build == 'true'
+        run: pnpm install --frozen-lockfile
+      - name: Save workspace pnpm store
+        if: steps.upstream.outputs.build == 'true' && steps.pnpm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: ${{ github.workspace }}/.cache/pnpm-store
+          key: ${{ runner.os }}-${{ runner.arch }}-pnpm-v1-${{ hashFiles('source/pnpm-lock.yaml') }}
+      - name: Build unsigned Intel DMG
+        id: build
+        if: steps.upstream.outputs.build == 'true'
+        run: pnpm run package:desktop:mac:x64:unsigned
+      - name: Save desktop package download cache
+        if: steps.upstream.outputs.build == 'true' && steps.desktop-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: ${{ github.workspace }}/.cache/dsh-desktop
+          key: ${{ runner.os }}-${{ runner.arch }}-dsh-desktop-v1-${{ hashFiles('source/scripts/primary-runtime/lock.json', 'source/apps/desktop/package.json', 'source/apps/desktop/scripts/prepare-dsh.ts') }}
+      - name: Publish rolling nightly release
+        if: steps.upstream.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
+        run: |
+          set -euo pipefail
+          dmgs=(apps/desktop/.desktop-build/targets/mac-x64/unsigned-artifacts/*-mac-x64-unsigned.dmg)
+          if (( ${#dmgs[@]} != 1 )); then
+            echo "expected exactly one macOS x64 DMG, got ${#dmgs[@]}" >&2
+            exit 1
+          fi
+          asset="deepseek-harness-macos-x64-unsigned.dmg"
+          assets_dir="${RUNNER_TEMP}/release-assets"
+          mkdir -p "$assets_dir"
+          asset_path="${assets_dir}/${asset}"
+          mv "${dmgs[0]}" "$asset_path"
+          sum_path="${asset_path}.sha256"
+          digest="$(shasum -a 256 "$asset_path" | awk '{print $1}')"
+          printf '%s  %s\n' "$digest" "$asset" > "$sum_path"
+          version="$(node -p "require('./package.json').version")"
+          commit="$(git rev-parse HEAD)"
+          notes="${RUNNER_TEMP}/release-notes.md"
+          {
+            echo "Automated unsigned Intel (x64) macOS build of DeepSeek Harness Desktop from [upstream master](https://github.com/deepseek-ai/deepseek-harness/commit/${commit})."
+            echo
+            echo "- Product version: \`${version}\`"
+            echo "- Source commit: \`${commit}\`"
+            echo "- Built: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "- SHA-256: \`${digest}\`"
+            echo "- Workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo
+            echo "This build is unsigned and not notarized. On first launch, right-click DeepSeek Harness and choose Open, or run \`xattr -cr \"/Applications/DeepSeek Harness.app\"\`. Automatic updates are not included."
+          } > "$notes"
+          tag="macos-x64-nightly"
+          title="DeepSeek Harness · macOS Intel (x64) nightly (v${version})"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release edit "$tag" --title "$title" --notes-file "$notes" --prerelease
+          else
+            gh release create "$tag" --target "$DEFAULT_BRANCH" --title "$title" --notes-file "$notes" --prerelease
+          fi
+          gh release upload "$tag" "$asset_path" "$sum_path" --clobber
+          {
+            echo "## macOS Intel (x64) nightly"
+            echo
+            echo "- Product version: \`${version}\`"
+            echo "- Source commit: \`${commit}\`"
+            echo "- SHA-256: \`${digest}\`"
+            echo "- Asset: \`${asset}\` in release \`${tag}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Retain packaging diagnostics on failure
+        if: failure() && steps.upstream.outputs.build == 'true'
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: macos-x64-packaging-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: source/apps/desktop/.desktop-build/packaging-runs/
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 7
